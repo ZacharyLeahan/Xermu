@@ -18,6 +18,23 @@ Headless mode uses a private Partition1, 64 MiB, a 24 guest-second limit, PNG ca
 
 Exit 1 indicates a runtime failure or watchdog stop, 2 indicates missing capture evidence or an unexpected headless stop. A zero exit never certifies Home. Inspect the images for readable text and repeat a controller movement to check that focus changes and returns. Compare against the same release on hardware.
 
+## Repeat the Home navigation test
+
+Use a fresh output directory with the same ZIP, hash and runtime as above.
+The launcher sets XERMU_PAD_720=1 to read 3072 bytes per 720-pixel row
+on the Beta 2 skin. Use --original-pitch for a negative control.
+The optional check requires Pillow and the original English menu layout.
+
+```powershell
+$out = 'C:\private\nav-001'
+python -B tools/kodi/probe.py $zip $sha $out --run $exe --input-script tools/kodi/nav.txt
+python -B tools/kodi/check_focus.py $out
+```
+
+The two scripted presses occur at 12 and 18 guest seconds. Inspect the PNGs
+at 10, 16 and 22 seconds for readable labels and the Watch prompt. The check
+samples highlight color and cannot verify text, physical input or playback.
+
 ## Resolve a guest code address
 
 Add `--symbols C:\private\xbmc C:\private\matching.map` to the launch command for automatic final headless EIP lookup in report.json.
