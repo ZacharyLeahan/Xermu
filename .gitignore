@@ -27,6 +27,7 @@ data/
 # Debug / analysis scripts
 *.py
 !tools/*.py
+!tools/kodi/*.py
 
 # Output captures
 *_output.txt
