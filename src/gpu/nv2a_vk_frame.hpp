@@ -1409,6 +1409,16 @@ inline DisplayMode display_mode(const Nv2aState& nv) {
             m.width = mode_width;
         }
         m.height = m.width >= 1920 ? 1080 : m.width >= 1280 ? 720 : 480;
+        // XODK can switch to a padded triple buffer after AvSetDisplayMode.
+        // The Kodi probe uses 768 pixels per row with only 720 visible.
+        // Apply only to this mode, for both the frontend and RAM captures.
+        if (m.width == 720 && m.height == 480 && m.pitch == 2880 && m.bpp() == 4 && !m.line_shift) {
+            static const bool padded = [] {
+                const char* v = getenv("XERMU_PAD_720");
+                return v && v[0] == '1' && !v[1];
+            }();
+            if (padded) m.pitch = 3072;
+        }
     } else if (const uint8_t* cr = nv.crtc_cr; cr[0x28] & 3) {
         // No HLE display mode: the mode a kernel programmed into the CRTC
         // (pixel depth, pitch, display end) and the RAMDAC (16-bit format).

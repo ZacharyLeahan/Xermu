@@ -104,6 +104,7 @@ def trial(args, report):
     env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp))
     env.update(XERMU_HDD_DIR=str(out/'hdd'), XERMU_VFS_CACHE=str(out/'cache'), XERMU_LOG='info',
                XERMU_XKERNEL_LAUNCH_PATH=r'\Device\Harddisk0\Partition1\Apps\KodiOmega\default.xbe')
+    env['XERMU_PAD_720'] = '0' if args.original_pitch else '1'
     if args.trace_pc:
         env['XERMU_BREAK'] = ','.join(format(pc, 'x') for pc in args.trace_pc)
         env['XERMU_BREAK_LIMIT'] = '2'
@@ -150,6 +151,7 @@ def main():
     parser.add_argument('--symbols', nargs=2, type=Path, metavar=('PE', 'MAP'),
                         help='Resolve the final headless EIP using local linker outputs')
     parser.add_argument('--window', action='store_true')
+    parser.add_argument('--original-pitch', action='store_true', help='Use the unmodified AV scanout pitch')
     parser.add_argument('--trace-pc', action='append', type=lambda s: int(s, 16))
     parser.add_argument('--input-script', type=Path)
     args = parser.parse_args()
