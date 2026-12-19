@@ -524,7 +524,7 @@ inline bool seh_cpu_exception(Executor& exec, SehFrames& frames, uint8_t vector,
                 vector, address, code);
     if (exec.on_debug_exception) {
         if (vector == 14)
-            std::fprintf(stderr, "[hle] page fault %s va=0x%08X\n", (error & 2) ? "write" : "read", params[1]);
+            xlog::print(xlog::Level::warning, "[hle] page fault %s va=0x%08X\n", (error & 2) ? "write" : "read", params[1]);
         exec.on_debug_exception(exec, address, exec.debug_exception_user);
     }
     seh_raise(exec, frames, 0, code, 0, address, n, params, eip, exec.ctx.gp[GP_ESP]);

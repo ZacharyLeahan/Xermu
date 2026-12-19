@@ -8,6 +8,7 @@
 // loads/stores are naturally atomic on x86.
 // ---------------------------------------------------------------------------
 
+#include "cpu/log.hpp"
 #include "hle/bootstrap.hpp"
 #include <thread>
 #include "tools/guest_debug.hpp"
@@ -241,7 +242,7 @@ private:
                 // HLE: its scheduler (run_step).
                 if (debug.active()) debug.poll();
                 if (!run_step(*sys, STEPS_PER_ITER)) {
-                    if (debug.active()) std::fputs(hle_dump_threads(*sys).c_str(), stderr);
+                    if (debug.active()) xlog::print(xlog::Level::trace, "%s", hle_dump_threads(*sys).c_str());
                     halt_eip_.store(sys->exec->ctx.eip, std::memory_order_relaxed);
                     halt_eax_.store(sys->exec->ctx.gp[GP_EAX], std::memory_order_relaxed);
                     halted_flag.store(true, std::memory_order_release);
