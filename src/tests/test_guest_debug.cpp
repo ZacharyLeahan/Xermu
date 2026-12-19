@@ -77,6 +77,26 @@ int main() {
             ok &= check(g_seen.old == before, "reported before the store");
             ok &= check(g_seen.rearms >= 1, "the watch was armed again");
         }
+        // Dispatch exactly one instruction at a breakpoint, then resume.
+        {
+            auto exec = make_test_executor();
+            exec->memory_mode = mode;
+            if (!exec->init()) return 1;
+            exec->load_guest(CODE, code, sizeof code);
+            exec->add_hook(CODE);
+            bool stepped = false;
+            exec->hook_user = &stepped;
+            exec->on_hook = [](Executor& machine, uint32_t pc, void* user) {
+                if (pc == CODE) {
+                    machine.hook_bypass_ = pc;
+                    machine.debug_step = true;
+                } else {
+                    *static_cast<bool*>(user) = pc == CODE + 5 && machine.ctx.gp[GP_EAX] == 1;
+                }
+            };
+            exec->run(CODE, 1000);
+            ok &= check(stepped && exec->ctx.halted && exec->ctx.gp[GP_EAX] == 2, "debug step and resume");
+        }
         // The facility: a breakpoint mid-trace and a watch on 4 bytes.
         {
             auto exec = make_test_executor();

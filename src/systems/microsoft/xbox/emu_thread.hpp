@@ -10,6 +10,7 @@
 
 #include "hle/bootstrap.hpp"
 #include <thread>
+#include "tools/guest_debug.hpp"
 #include "host_thread.hpp"
 #include <mutex>
 #include <condition_variable>
@@ -159,6 +160,13 @@ private:
             ~Unpace() { if (hw) hw->realtime = nullptr; }
         } unpace{paced};
 
+        GuestDebug debug;
+        if (sys && boot_mode == BootMode::Hle) {
+            debug.configure_from_env();
+            debug.threads = [this] { return hle_dump_threads(*sys); };
+            debug.stopping = [this] { return stopping(); };
+            debug.attach(*sys->exec);
+        }
         while (!stop_flag.load(std::memory_order_acquire)) {
             // Handle pause.
             {
@@ -231,7 +239,9 @@ private:
                 }
             } else {
                 // HLE: its scheduler (run_step).
+                if (debug.active()) debug.poll();
                 if (!run_step(*sys, STEPS_PER_ITER)) {
+                    if (debug.active()) std::fputs(hle_dump_threads(*sys).c_str(), stderr);
                     halt_eip_.store(sys->exec->ctx.eip, std::memory_order_relaxed);
                     halt_eax_.store(sys->exec->ctx.gp[GP_EAX], std::memory_order_relaxed);
                     halted_flag.store(true, std::memory_order_release);

@@ -186,6 +186,135 @@ static void test_file_handles(Kernel& k) {
     CHECK(k.rd32(out) == 0);
 }
 
+static void test_thread_reclamation() {
+    printf("=== thread create/exit/close: bounded KPCR allocations ===\n");
+    auto kp = std::make_unique<Kernel>();
+    Kernel& k = *kp;
+    size_t warm_maps = 0;
+    uint64_t warm_free = 0;
+    for (unsigned i = 0; i < 32; ++i) {
+        CHECK(k.call(ORD_PsCreateSystemThreadEx,
+                     {SCRATCH, 0, 0x4000, 0x100, 0, 0x11000, 0, 0, 0, 0}) == 0);
+        const PendingThread t = k.heap.pending_threads.back();
+        k.heap.pending_threads.pop_back();
+        const ThreadStart st = ps_start_thread(k.heap, k.exec, t, 0);
+        if (i == 0) { warm_maps = k.heap.sys_maps.size(); warm_free = k.heap.free_bytes(); }
+        CHECK(k.heap.sys_maps.size() == warm_maps);
+        CHECK(k.heap.free_bytes() == warm_free);
+        if (i == 31) printf("  32 cycles: mappings=%zu free=%llu (warm mappings=%zu free=%llu)\n",
+                            k.heap.sys_maps.size(), (unsigned long long)k.heap.free_bytes(),
+                            warm_maps, (unsigned long long)warm_free);
+        k.exec.ctx.fs_base = st.fs_base;
+        CHECK(k.call(ORD_NtClose, {t.handle}) == 0); // close before exit
+        k.call(ORD_PsTerminateSystemThread, {0});
+        // The scheduler's exit sequence, then another thread's context.
+        k.heap.sys_release(k.exec, t.stack);
+        k.heap.signal_thread_object(k.ram.data(), RAM_SIZE, t.handle);
+        CHECK(k.heap.sys_mapping(st.fs_base) != nullptr); // never free active FS
+        k.exec.ctx.fs_base = FS_BASE;
+    }
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.kpcr_allocated == 32 && k.heap.kpcr_reclaimed == 32);
+    CHECK(k.heap.thread_pointer_objects.empty() && k.heap.retired_kpcr.empty());
+}
+
+static void test_thread_referenced_lifetime() {
+    printf("=== thread lifetime: references, notify, APC and active FS ===\n");
+    auto kp = std::make_unique<Kernel>();
+    Kernel& k = *kp;
+    CHECK(k.call(ORD_PsCreateSystemThreadEx,
+                 {SCRATCH, 0, 0x4000, 0x100, 0, 0x11000, 0, 0, 0, 0}) == 0);
+    const PendingThread t = k.heap.pending_threads.back();
+    k.heap.pending_threads.clear();
+    const ThreadStart st = ps_start_thread(k.heap, k.exec, t, 0);
+    k.exec.ctx.fs_base = st.fs_base;
+    const uint32_t obj = k.heap.objects.at(t.handle), kt = st.fs_base + HLE_KPCR_KTHREAD;
+    CHECK(k.rd32(kt + xboxkrnl::kthread::TLS_DATA) >= t.stack);
+    CHECK(k.call(ORD_ObReferenceObjectByHandle, {XbeHeap::CURRENT_THREAD, 0, SCRATCH}) == 0);
+    CHECK(k.rd32(SCRATCH) == kt && k.heap.refs.at(obj) == 3);
+    CHECK(k.call(ORD_ObReferenceObjectByPointer, {kt, KDATA_PsThreadObjectType()}) == 0);
+    CHECK(k.heap.refs.at(obj) == 4);
+    k.fastcall(ORD_ObfDereferenceObject, kt);
+    CHECK(k.call(ORD_NtDuplicateObject, {t.handle, SCRATCH, 0}) == 0);
+    const uint32_t dup = k.rd32(SCRATCH);
+    CHECK(k.call(ORD_NtClose, {t.handle}) == 0);
+    // A waiter holding the referenced second KTHREAD must be signaled
+    // just like a waiter on a real handle to the canonical object.
+    k.exec.ctx.fs_base = FS_BASE;
+    k.exec.ctx.eip = hle_stub_addr(ORD_KeWaitForSingleObject) + 7;
+    k.call(ORD_KeWaitForSingleObject, {kt, 0, 0, 0, 0});
+    CHECK(k.heap.waiting_on.count(FS_BASE) && k.heap.wait_retry);
+    k.exec.ctx.fs_base = st.fs_base;
+    k.heap.thread_notify.push_back(0x11200);
+    // Notify must run with valid KPCR/stack before termination, not be
+    // discarded by the reaper. Simulate its NTAPI return into terminate.
+    k.exec.ctx.gp[GP_ESP] = STACK;
+    k.wr32(STACK, RET_ADDR); k.wr32(STACK + 4, 0x42);
+    default_hle_handler(k.exec, ORD_PsTerminateSystemThread, &k.heap);
+    CHECK(k.heap.exit_notified.count(st.fs_base));
+    CHECK(k.heap.thread_objects.count(t.handle) && k.heap.sys_mapping(st.fs_base));
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.kpcr_reclaimed == 0);
+    k.exec.ctx.gp[GP_ESP] = STACK;
+    k.wr32(STACK, RET_ADDR); k.wr32(STACK + 4, 0x42);
+    default_hle_handler(k.exec, ORD_PsTerminateSystemThread, &k.heap);
+    CHECK(!k.heap.exit_notified.count(st.fs_base) && k.exec.ctx.eip == 0xFFFFFFFFu);
+    k.heap.sys_release(k.exec, t.stack);
+    k.heap.signal_thread_object(k.ram.data(), RAM_SIZE, t.handle);
+    CHECK(k.rd32(obj + 0x120) == 0x42 && k.rd32(kt + 0x120) == 0x42);
+    CHECK(k.rd32(obj + 4) == 1 && k.rd32(kt + 4) == 1);
+    CHECK(k.heap.pulsed.count(FS_BASE));
+    k.exec.ctx.fs_base = FS_BASE;
+    k.exec.ctx.eip = hle_stub_addr(ORD_KeWaitForSingleObject) + 7;
+    CHECK(k.call(ORD_KeWaitForSingleObject, {kt, 0, 0, 0, 0}) == 0);
+    k.exec.ctx.fs_base = st.fs_base;
+    CHECK(k.call(ORD_NtWaitForSingleObject, {dup, 0, 0}) == 0);
+    // Retained pointer can still open a new real handle after exit.
+    CHECK(k.call(ORD_ObOpenObjectByPointer, {kt, KDATA_PsThreadObjectType(), SCRATCH}) == 0);
+    const uint32_t late = k.rd32(SCRATCH);
+    CHECK(k.call(ORD_NtClose, {dup}) == 0);
+    k.exec.ctx.fs_base = FS_BASE;
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.sys_mapping(st.fs_base) && k.heap.refs.at(obj) == 2);
+    k.fastcall(ORD_ObfDereferenceObject, kt);
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.sys_mapping(st.fs_base)); // late handle still holds it
+    CHECK(k.call(ORD_NtClose, {late}) == 0);
+    k.exec.ctx.fs_base = st.fs_base;
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.sys_mapping(st.fs_base)); // even zero refs cannot free active FS
+    k.exec.ctx.fs_base = FS_BASE;
+    // User APCs/timer APC targets must not survive FS reuse.
+    k.heap.apcs[st.fs_base].push_back({0x11400, 0, 0, 0});
+    k.heap.timers[SCRATCH].apc = 0x11400;
+    k.heap.timers[SCRATCH].apc_fs = st.fs_base;
+    k.heap.wait_deadline[st.fs_base] = 123;
+    // Kernel APC rundown is not implemented: explicitly retain until gone.
+    k.heap.kernel_apcs[st.fs_base].push_back(SCRATCH + 0x100);
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(k.heap.sys_mapping(st.fs_base) && k.heap.pinned_kpcr.count(st.fs_base));
+    k.heap.kernel_apcs.erase(st.fs_base);
+    k.heap.reap_thread_kpcr(k.exec);
+    CHECK(!k.heap.sys_mapping(st.fs_base) && k.heap.kpcr_reclaimed == 1);
+    CHECK(!k.heap.apcs.count(st.fs_base) && !k.heap.wait_deadline.count(st.fs_base));
+    CHECK(k.heap.timers.at(SCRATCH).apc == 0 && k.heap.timers.at(SCRATCH).apc_fs == 0);
+    CHECK(k.heap.thread_fs.empty() && k.heap.thread_pointer_objects.empty());
+}
+
+static void test_thread_object_allocation_failure() {
+    printf("=== thread object allocation failure: release stack and KPCR ===\n");
+    auto kp = std::make_unique<Kernel>();
+    Kernel& k = *kp;
+    // Enough physical pages for stack+TLS (five) and KPCR (two), but not
+    // the object manager's first pool chunk.
+    only_free(k, {0x100000, 0x101000, 0x102000, 0x103000, 0x104000, 0x105000, 0x106000});
+    const uint64_t before = k.heap.free_bytes();
+    CHECK(k.call(ORD_PsCreateSystemThreadEx,
+                 {SCRATCH, 0, 0x4000, 0x100, 0, 0x11000, 0, 0, 0, 0}) == 0xC000009Au);
+    CHECK(k.heap.free_bytes() == before && k.heap.sys_maps.empty());
+    CHECK(k.heap.pending_threads.empty() && k.heap.thread_kpcr.empty());
+}
+
 static void test_thread_handles(Kernel& k) {
     printf("=== thread handles: duplicates, NtCurrentThread(), exit signal ===\n");
     const uint32_t out = SCRATCH + 0x40, prev = SCRATCH + 0x44;
@@ -551,6 +680,41 @@ static void test_very_long_timeout(Kernel& k) {
     k.exec.ctx.eip = 0x80011100u;
     CHECK(k.call(ORD_NtWaitForSingleObject, {ev, 0, timeout}) == X_STATUS_SUCCESS && k.exec.ctx.eip == 0x80011100u);
     k.exec.ctx.fs_base = FS_BASE;
+    CHECK(k.call(ORD_NtClose, {ev}) == X_STATUS_SUCCESS);
+}
+
+static void test_absolute_timeout(Kernel& k) {
+    printf("=== absolute waits block until signaled or past system time ===\n");
+    constexpr uint32_t out = SCRATCH + 0xB0, timeout = SCRATCH + 0xB8;
+    CHECK(k.call(ORD_NtCreateEvent, {out, 0, 0, 0}) == X_STATUS_SUCCESS);
+    const uint32_t ev = k.rd32(out);
+    uint64_t clock = systems::xbox::DEVICE_TICKS_PER_SECOND;
+    k.heap.device_clock = &clock;
+    const uint64_t now = k.heap.boot_system_time + k.heap.interrupt_time();
+    constexpr uint32_t T = 0x00078000u;
+    k.exec.ctx.fs_base = T;
+    auto wait = [&](uint64_t due) {
+        k.wr32(timeout, uint32_t(due));
+        k.wr32(timeout+4, uint32_t(due >> 32));
+        k.exec.ctx.eip = 0x80011100u;
+        return k.call(ORD_NtWaitForSingleObject, {ev, 0, timeout});
+    };
+    CHECK(wait(0) == 0x102u);
+    CHECK(wait(now - 1) == 0x102u);
+    CHECK(wait(now) == 0x102u);
+    const uint64_t deadline = now + 5'000'000;
+    wait(deadline);
+    CHECK(k.exec.ctx.eip == 0x80011100u - 7 && k.heap.wait_deadline.count(T));
+    clock += systems::xbox::DEVICE_TICKS_PER_SECOND / 2;
+    CHECK(wait(deadline) == 0x102u && !k.heap.wait_deadline.count(T));
+    wait(deadline + 1);
+    CHECK(k.exec.ctx.eip == 0x80011100u - 7 && k.heap.wait_deadline.count(T));
+    k.exec.ctx.fs_base = FS_BASE;
+    CHECK(k.call(ORD_NtSetEvent, {ev, 0}) == X_STATUS_SUCCESS);
+    k.exec.ctx.fs_base = T;
+    CHECK(wait(deadline + 1) == X_STATUS_SUCCESS && !k.heap.wait_deadline.count(T));
+    k.exec.ctx.fs_base = FS_BASE;
+    k.heap.device_clock = nullptr;
     CHECK(k.call(ORD_NtClose, {ev}) == X_STATUS_SUCCESS);
 }
 
@@ -1675,6 +1839,7 @@ int main() {
         test_pulse_event(k);
         test_signal_satisfies_waiters(k);
         test_very_long_timeout(k);
+        test_absolute_timeout(k);
         test_suspend_count_limit(k);
         test_object_types_and_headers(k);
         test_read_write_locks(k);
@@ -1711,6 +1876,9 @@ int main() {
         test_string_init_contiguous(k);
     }
     fsys::remove_all(root);
+    test_thread_reclamation();
+    test_thread_referenced_lifetime();
+    test_thread_object_allocation_failure();
     printf("test_hle_objects: %s\n", g_failures ? "FAIL" : "PASS");
     return g_failures ? 1 : 0;
 }

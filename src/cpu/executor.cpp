@@ -1488,6 +1488,14 @@ RunExit Executor::run(uint32_t entry_eip, uint64_t max_steps) {
             result = RunExit::exit_requested;
             break;
         }
+        if (debug_stopped_after_step && on_hook) {
+            debug_stopped_after_step = false;
+            prev_trace = nullptr;
+            ++ff_epoch_;
+            on_hook(*this, eip, hook_user);
+            ++steps;
+            continue;
+        }
         if (is_hooked(eip)) {
             if (hook_bypass_ == eip) {
                 hook_bypass_ = ~0u;  // trampoline: run the guest code this once
@@ -1501,6 +1509,7 @@ RunExit Executor::run(uint32_t entry_eip, uint64_t max_steps) {
             }
         }
 
+        step_one |= debug_step;
         record_history(eip);
 
         // HLE: EIP outside guest RAM and below the flash/device range
@@ -1821,6 +1830,10 @@ RunExit Executor::run(uint32_t entry_eip, uint64_t max_steps) {
         ctx.pa_window_from_jit = ctx.fastmem_base - ctx.jit_base;
         if (tf_step) boundary_flags_ |= BOUNDARY_TF | BOUNDARY_TF_TRAP;
         dispatch_trace(&ctx, t->host_code);
+        if (debug_step) {
+            debug_stopped_after_step = true;
+            debug_step = false;
+        }
         MmioMap::tl_time = nullptr;
         if (dispatch_bias_) {
             ctx.cycles_left += dispatch_bias_;

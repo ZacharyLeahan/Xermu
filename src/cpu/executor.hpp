@@ -721,6 +721,12 @@ struct Executor {
     // or sets hook_bypass_ to run the guest code there (a breakpoint).
     // Traces are never linked, cached or continued into a hooked address.
     using HookFn = void(*)(Executor& exec, uint32_t eip, void* user);
+    // Opt-in debugger. Dispatch a single unlinked instruction without
+    // exposing TF or delivering a trap to the guest.
+    bool debug_step = false;
+    bool debug_stopped_after_step = false;
+    HookFn   on_debug_exception = nullptr;
+    void*    debug_exception_user = nullptr;
     HookFn   on_hook   = nullptr;
     void*    hook_user = nullptr;
     void add_hook(uint32_t eip);      // both drop all translated code

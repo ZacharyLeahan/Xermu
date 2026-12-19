@@ -636,6 +636,10 @@ int capture_main(int argc, char** argv) {
     systems::xbox::PusherSync pusher_sync;   // DMA_GET reads may run the pusher
     GuestDebug guest_debug;   // XERMU_BREAK*, XERMU_WATCH* (see guest_debug.hpp)
     guest_debug.configure_from_env();
+    guest_debug.threads = [&] { return systems::xbox::hle_dump_threads(sys); };
+    const char* test_fault = std::getenv("XERMU_TEST_FAULT");
+    guest_debug.inject_divide = test_fault && std::string(test_fault) == "zero-divisor-once";
+    guest_debug.inject_null_key = test_fault && std::string(test_fault) == "null-key-once";
     auto attach_machine = [&]() {
         sys.hw->nv2a.gpu_pusher = true;
         guest_debug.attach(*sys.exec);
@@ -715,6 +719,9 @@ int capture_main(int argc, char** argv) {
     auto guest_ticks = [&]() { return guest_base + sys.hw->device_time; };
     uint32_t shown_start = 0;     // --progress: the CRTC start address last seen
     uint64_t shown_frames = 0;    // and how often it changed
+    const bool inspect_stalls = !xkernel && std::getenv("XERMU_STALL_THREADS");
+    double last_flip_guest = 0, next_stall_dump = 2;
+    unsigned stall_dumps = 0;
     std::string relaunches;   // for the RESULT: the images relaunched into
     unsigned relaunch_count = 0;
     uint64_t next_ms_capture = opt.capture_every_ms;   // --capture-every-ms: the next guest ms
@@ -870,11 +877,50 @@ int capture_main(int argc, char** argv) {
         // (a step is shorter than a frame).
         if (opt.progress && sys.hw) {
             const uint32_t start = sys.hw->nv2a.pcrtc_regs[systems::xbox::pcrtc::START / 4];
-            if (start != shown_start) { shown_start = start; ++shown_frames; }
+            if (start != shown_start) {
+                shown_start = start;
+                ++shown_frames;
+                last_flip_guest = guest;
+                next_stall_dump = 2;
+            }
+            // Observe independently of title timeouts. A static screen can
+            // also stop flipping, so only report evidence, never change scheduling.
+            if (inspect_stalls && shown_frames > 2 && guest - last_flip_guest >= next_stall_dump && stall_dumps < 8) {
+                ++stall_dumps;
+                next_stall_dump *= 2;
+                fprintf(stderr, "[stalled] guest=%.3f last_flip=%.3f frames=%llu last_ran=%d\n",
+                        guest, last_flip_guest, (unsigned long long)shown_frames, sys.last_ran);
+                for (int i = 0; i < int(sys.threads.size()); ++i) {
+                    const auto& t = sys.threads[i];
+                    if (!t.alive) continue;
+                    const auto age = sys.hw->device_time - std::min(sys.hw->device_time, t.last_run);
+                    fprintf(stderr, "[dispatch] thread=%d ready=%d priority=%d since_ms=%.3f pc=%08X\n",
+                            i, int(systems::xbox::hle_thread_ready(sys, i)), systems::xbox::hle_thread_priority(sys, i),
+                            1000.0 * age / systems::xbox::DEVICE_TICKS_PER_SECOND, t.eip);
+                }
+                fputs(systems::xbox::hle_dump_threads(sys).c_str(), stderr);
+                fflush(stderr);
+            }
         }
         if (opt.progress && step % opt.progress == 0)
             printf("[capture] progress step=%u guest=%.3f seconds=%.2f frames=%llu\n", step, guest, secs,
                    (unsigned long long)shown_frames);
+        // Use the same HLE accounting as MmQueryStatistics. Host RSS includes
+        // GPU and translation caches and cannot diagnose guest growth.
+        if (!xkernel && opt.progress && step % opt.progress == 0 && std::getenv("XERMU_MEMORY_STATS")) {
+            unsigned long long committed = 0, reserved = 0;
+            for (const auto& region : sys.hle_heap.vm_regions) {
+                reserved += region.size;
+                for (auto page : region.page) if (page) committed += 4096;
+            }
+            printf("[memory] guest=%.3f free=%llu committed=%llu reserved=%llu regions=%zu\n",
+                   guest, (unsigned long long)sys.hle_heap.free_bytes(), committed, reserved,
+                   sys.hle_heap.vm_regions.size());
+            printf("[thread-memory] guest=%.3f allocated=%llu reclaimed=%llu owned=%zu retired=%zu pinned=%zu\n",
+                   guest, (unsigned long long)sys.hle_heap.kpcr_allocated,
+                   (unsigned long long)sys.hle_heap.kpcr_reclaimed, sys.hle_heap.thread_kpcr.size(),
+                   sys.hle_heap.retired_kpcr.size(), sys.hle_heap.pinned_kpcr.size());
+        }
         if (opt.time_limit > 0 && secs >= opt.time_limit) { end = "time-limit"; break; }
         if (opt.guest_seconds > 0 && guest >= opt.guest_seconds) { end = "guest-seconds"; break; }
     }
@@ -920,6 +966,13 @@ int capture_main(int argc, char** argv) {
                "(their overflow read guest RAM)\n", sizes.c_str(), renderer.arena_device_local ? "device-local" : "system memory",
                (unsigned long long)renderer.arena_grows, (unsigned long long)renderer.arena_full_batches);
     }
+    if (guest_debug.copy_limit)
+        printf("[copy] calls=%llu unreadable=%llu large=%llu max=%u limit=%u\n",
+               (unsigned long long)guest_debug.copy_calls, (unsigned long long)guest_debug.copy_unreadable,
+               (unsigned long long)guest_debug.copy_large, guest_debug.copy_max, guest_debug.copy_limit);
+    for (const auto& s : guest_debug.copy_sites)
+        if (s.ret) printf("[copy-site] ret=%08X calls=%llu src_plus16=%llu dst_plus16=%llu size16=%llu nonmultiple16=%llu max=%u\n",
+                          s.ret, s.calls, s.src_plus16, s.dst_plus16, s.bytes16, s.unaligned_size, s.max_bytes);
     if (sys.exec->gpu_guard_pages_set.load())
         printf("[capture] GPU write guards: %llu pages guarded, %llu accesses met one\n",
                (unsigned long long)sys.exec->gpu_guard_pages_set.load(), (unsigned long long)sys.exec->gpu_guard_faults.load());

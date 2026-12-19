@@ -32,9 +32,32 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <functional>
+#include <thread>
+#include <fstream>
 
 class GuestDebug {
 public:
+    std::function<std::string()> threads;
+    std::function<bool()> stopping;
+    bool inject_null_key = false;
+    bool inject_divide = false;
+    uint32_t copy_entry = 0, copy_limit = 0, copy_max = 0;
+    uint64_t copy_calls = 0, copy_unreadable = 0, copy_large = 0;
+    struct CopySite {
+        uint32_t ret = 0, max_bytes = 0;
+        unsigned long long calls = 0, src_plus16 = 0, dst_plus16 = 0, bytes16 = 0, unaligned_size = 0;
+        void observe(uint32_t dst, uint32_t src, uint32_t count) {
+            ++calls;
+            if (count > max_bytes) max_bytes = count;
+            if (src > dst && src - dst == 16) ++src_plus16;
+            if (dst > src && dst - src == 16) ++dst_plus16;
+            if (count == 16) ++bytes16;
+            if (count % 16) ++unaligned_size;
+        }
+    };
+    CopySite copy_sites[2];
     // Reads the XERMU_BREAK* / XERMU_WATCH* variables.
     void configure_from_env() {
         auto env = [](const char* n) { const char* v = std::getenv(n); return v ? std::string(v) : std::string(); };
@@ -42,6 +65,11 @@ public:
             const std::string v = env(n);
             return v.empty() ? def : uint32_t(std::strtoul(v.c_str(), nullptr, 0));
         };
+        if (env("XERMU_CONTROL") == "1") control_ = "guest.cmd.txt";
+        copy_entry = num("XERMU_COPY_ENTRY", 0);
+        copy_limit = num("XERMU_COPY_LIMIT", 0);
+        copy_sites[0].ret = num("XERMU_COPY_RETURN_A", 0);
+        copy_sites[1].ret = num("XERMU_COPY_RETURN_B", 0);
         configure(env("XERMU_BREAK"), env("XERMU_BREAK_MEM"), env("XERMU_WATCH"), num("XERMU_BREAK_STACK", 8),
                   num("XERMU_BREAK_LIMIT", 16), num("XERMU_WATCH_LIMIT", 64));
     }
@@ -87,8 +115,17 @@ public:
 
     // Install on a machine's executor (again after a relaunch: a new one).
     void attach(Executor& exec) {
-        if (!active()) return;
         exec_ = &exec;
+        exec.on_debug_exception = [](Executor& machine, uint32_t pc, void* ptr) {
+            auto& dbg = *static_cast<GuestDebug*>(ptr);
+            std::fprintf(stderr, "[fault] 0x%08X eflags=%08X\n", pc, machine.ctx.eflags);
+            log_regs("fault", machine.ctx.gp);
+            log_stack(machine, "fault", machine.ctx.gp[GP_ESP], 64);
+            if (dbg.threads) std::fputs(dbg.threads().c_str(), stderr);
+            std::fflush(stderr);
+        };
+        exec.debug_exception_user = this;
+        if (!active()) return;
         for (Break& b : breaks_) b.hits = 0;
         for (Watch& w : watches_) w.pa = UNMAPPED;
         if (!breaks_.empty()) {
@@ -184,11 +221,70 @@ private:
         std::fprintf(stderr, "\n");
     }
 
+    std::string control_;
+    bool stepping_ = false;
+
+    // A private command file in the launch directory. Consume one complete
+    // command at a time, always bounded so a dead client cannot hang shutdown.
+    void wait_command(uint32_t eip) {
+        if (control_.empty()) return;
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + std::chrono::minutes(2);
+        log_mem("code", eip, 16);
+        while (Clock::now() < deadline && !(stopping && stopping())) {
+            std::fprintf(stderr, "[debug] paused %08X\n", eip);
+            std::fflush(stderr);
+            std::string cmd;
+            while (Clock::now() < deadline && !(stopping && stopping())) {
+                std::ifstream stream(control_);
+                if (std::getline(stream, cmd)) {
+                    stream.close();
+                    if (std::remove(control_.c_str()) == 0) break;
+                    cmd.clear();
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            }
+            if (cmd.empty() || cmd == "continue") return;
+            if (cmd == "step") {
+                stepping_ = exec_->debug_step = true;
+                return;
+            }
+            if (cmd == "threads" && threads) std::fputs(threads().c_str(), stderr);
+            else if (cmd.rfind("mem ", 0) == 0)
+                log_mem("mem", uint32_t(std::strtoul(cmd.c_str()+4, nullptr, 16)), 64);
+            else std::fputs("[debug] expected step, continue, threads or mem HEX\n", stderr);
+        }
+    }
+
     static void on_break(Executor& exec, uint32_t eip, void* user) {
         auto& d = *static_cast<GuestDebug*>(user);
-        exec.hook_bypass_ = eip;   // run the guest code there next
+        if (exec.is_hooked(eip)) exec.hook_bypass_ = eip;
+        if (d.stepping_) {
+            d.stepping_ = false;
+            std::fprintf(stderr, "[break] 0x%08X step eflags=%08X\n", eip, exec.ctx.eflags);
+            log_regs("break", exec.ctx.gp);
+            log_stack(exec, "break", exec.ctx.gp[GP_ESP], d.stack_dwords_);
+            d.wait_command(eip);
+            return;
+        }
         for (Break& b : d.breaks_) {
             if (b.eip != eip || b.hits >= d.break_limit_) continue;
+            // Optional cdecl memcpy/memmove diagnostic. Ordinary calls must
+            // not exhaust the trace budget. No register or RAM changes.
+            if (eip == d.copy_entry && d.copy_limit) {
+                ++d.copy_calls;
+                uint32_t args[4] = {};
+                if (!peek(exec, exec.ctx.gp[GP_ESP], sizeof args, args)) {
+                    ++d.copy_unreadable;
+                } else {
+                    const uint32_t count = args[3];
+                    for (auto& site : d.copy_sites)
+                        if (site.ret && args[0] == site.ret) site.observe(args[1], args[2], count);
+                    if (count > d.copy_max) d.copy_max = count;
+                    if (count < d.copy_limit) continue;
+                    ++d.copy_large;
+                }
+            }
             ++b.hits;
             const GuestContext& c = exec.ctx;
             std::fprintf(stderr, "[break] 0x%08X hit %u eflags=%08X\n", eip, b.hits, c.eflags);
@@ -198,6 +294,30 @@ private:
                 uint32_t va = m.reg >= 0 ? c.gp[m.reg] + m.addr : m.addr;
                 if (m.deref && !peek(exec, va, 4, &va)) { std::fprintf(stderr, "[break]   mem *0x%08X: (unmapped)\n", va); continue; }
                 d.log_mem("mem", va, m.len);
+            }
+            d.wait_command(eip);
+            if (d.inject_divide) {
+                d.inject_divide = false;
+                uint8_t op[2] = {};
+                if (peek(exec, eip, 2, op) && op[0] == 0xF7 && op[1] == 0xF1 && c.gp[GP_ECX]) {
+                    std::fprintf(stderr, "[debug] TEST zero divisor at %08X, old ECX=%08X\n", eip, c.gp[GP_ECX]);
+                    exec.ctx.gp[GP_ECX] = 0;
+                    std::fflush(stderr);
+                }
+            }
+            if (d.inject_null_key) {
+                d.inject_null_key = false;
+                // Lab-only: replace the first thiscall argument in guest
+                // stack memory, never modify the XBE or guest code pages.
+                const uint32_t va = c.gp[GP_ESP] + 4;
+                const uint32_t pa = exec.paging_enabled() ? exec.walk_va(va, true) : unpaged_alias(c, va);
+                if ((va & 3) == 0 && va >= 0xD0000000 && va < 0xE0000000 &&
+                    pa < exec.ram_size && exec.ram_size - pa >= 4) {
+                    exec.prepare_host_write(pa, 4);
+                    std::memset(exec.phys + pa, 0, 4);
+                    std::fprintf(stderr, "[debug] TEST injected null key at PC %08X stack %08X\n", eip, va);
+                } else std::fputs("[debug] TEST refused unexpected guest stack\n", stderr);
+                std::fflush(stderr);
             }
         }
         d.poll_watches();

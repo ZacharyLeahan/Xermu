@@ -866,6 +866,18 @@ struct XbeHeap {
     // on; at zero the object is freed.  Objects the guest initialises in its
     // own memory (KeInitializeEvent, ...) are not counted.
     std::unordered_map<uint32_t, uint32_t> refs;
+    // The KPCR's second KTHREAD is another guest pointer to the thread
+    // object, not an uncounted allocation. Keep its mapping until every
+    // handle/pointer/wait reference is gone AND the CPU has switched FS.
+    std::unordered_map<uint32_t, uint32_t> thread_pointer_objects;
+    std::unordered_map<uint32_t, uint32_t> thread_kpcr; // object -> FS
+    std::vector<uint32_t> retired_kpcr;
+    std::unordered_set<uint32_t> pinned_kpcr;
+    uint64_t kpcr_allocated = 0, kpcr_reclaimed = 0;
+    uint32_t reference_object(uint32_t obj) const {
+        auto it = thread_pointer_objects.find(obj);
+        return it == thread_pointer_objects.end() ? obj : it->second;
+    }
     // A new object (from ob_create_object: after its OBJECT_HEADER), counted
     // from zero references.
     void track_object(uint32_t obj) { if (obj) refs[obj] = 0; }
@@ -896,12 +908,14 @@ struct XbeHeap {
         }
     }
     void ref_object(uint32_t obj) {
+        obj = reference_object(obj);
         if (auto it = refs.find(obj); it != refs.end()) {
             ++it->second;
             add_header_count(obj, 0, 1);
         }
     }
     void deref_object(uint32_t obj) {
+        obj = reference_object(obj);
         auto it = refs.find(obj);
         if (it == refs.end()) return;
         add_header_count(obj, 0, -1);
@@ -915,6 +929,7 @@ struct XbeHeap {
     std::unordered_set<uint32_t> permanent_objects;
     // A handle to `obj` (a reference).
     uint32_t add_object_handle(uint32_t obj) {
+        obj = reference_object(obj);
         const uint32_t h = next_handle++;
         objects[h] = obj;
         add_header_count(obj, 4, 1);
@@ -923,6 +938,15 @@ struct XbeHeap {
     }
     // The last reference is gone: drop what refers to the object and free it.
     void destroy_object(uint32_t obj) {
+        if (auto it = thread_kpcr.find(obj); it != thread_kpcr.end()) {
+            retired_kpcr.push_back(it->second);
+            thread_pointer_objects.erase(it->second + 0x1000);
+            thread_kpcr.erase(it);
+        }
+        const uint32_t key = obj_pa(obj);
+        thread_priority.erase(key);
+        thread_abs_priority.erase(key);
+        thread_disable_boost.erase(key);
         if (auto f = file_objects.find(obj); f != file_objects.end()) {
             fs.close(f->second);                    // the stand-in's own file handle
             file_objects.erase(f);
@@ -1014,6 +1038,11 @@ struct XbeHeap {
     // The thread exited: its object is signaled and loses the thread's
     // reference.
     void signal_thread_object(uint8_t* ram, uint32_t ram_size, uint32_t handle) {
+        // No new APC or suspend operation may find an exited thread via a
+        // stale FS. Handles still hold the signaled ETHREAD normally.
+        thread_fs.erase(handle);
+        thread_suspend.erase(handle);
+        pending_apcs.erase(handle);
         auto it = thread_objects.find(handle);
         if (it == thread_objects.end()) return;
         const uint32_t obj = it->second, pa = obj_pa(obj);
@@ -1022,6 +1051,17 @@ struct XbeHeap {
             memcpy(ram + pa + 4, &one, 4);
             ram[pa + 0x2C] = 4;                     // KTHREAD State: Terminated
             ram[pa + 0x77] = 1;                     // KTHREAD HasTerminated
+        }
+        if (auto kp = thread_kpcr.find(obj); kp != thread_kpcr.end()) {
+            const uint32_t kt = obj_pa(kp->second + 0x1000);
+            if (uint64_t(kt) + 0x140 <= ram_size && uint64_t(pa) + 0x140 <= ram_size) {
+                const uint32_t one = 1;
+                memcpy(ram + kt + 4, &one, 4);
+                ram[kt + 0x2C] = 4;
+                ram[kt + 0x77] = 1;
+                memcpy(ram + kt + 0x120, ram + pa + 0x120, 4);
+                satisfy_waiters(ram, ram_size, kt);
+            }
         }
         sync_progress = true;
         satisfy_waiters(ram, ram_size, pa);
@@ -1330,6 +1370,60 @@ struct XbeHeap {
     bool sys_release(Executor& exec, uint32_t va) {
         SysMapping m{};
         return sys_unmap(exec, va, &m);
+    }
+    // At HLE/scheduler safe points: never executing another thread's guest
+    // callback, and the active FS mapping is always excluded below.
+    // Complex guest rundown is deliberately not invented: retain a KPCR
+    // with queued kernel APCs, owned mutants/queue links or unfinished I/O.
+    void reap_thread_kpcr(Executor& exec) {
+        GuestMem mem = guest_mem(exec);
+        for (auto it = retired_kpcr.begin(); it != retired_kpcr.end();) {
+            const uint32_t fs = *it, kt = fs + 0x1000;
+            if (exec.ctx.fs_base == fs) { ++it; continue; }
+            const uint32_t mh = kt + 0x10;
+            const bool blocked =
+                (kernel_apcs.count(fs) && !kernel_apcs.at(fs).empty()) ||
+                (io_completions.count(fs) && !io_completions.at(fs).empty()) ||
+                (io_syncs.count(fs) && !io_syncs.at(fs).empty()) ||
+                (seh.count(fs) && !seh.at(fs).empty()) ||
+                (mem.rd32(mh) && mem.rd32(mh) != mh) ||
+                mem.rd32(kt + 0x78) ||
+                std::any_of(pending_reads.begin(), pending_reads.end(),
+                            [&](const PendingRead& r) { return r.fs == fs; });
+            if (blocked) {
+                if (pinned_kpcr.insert(fs).second)
+                    xlog::print(xlog::Level::warning,
+                                "[thread-memory] retaining FS=%08X: guest rundown still required\n", fs);
+                ++it;
+                continue;
+            }
+            // A timer can outlive its setting thread, but its APC cannot be
+            // delivered into a later thread that reuses this FS address.
+            for (auto& [key, timer] : timers)
+                if (timer.apc_fs == fs) timer.apc = timer.apc_fs = 0;
+            apcs.erase(fs);
+            kernel_apcs.erase(fs);
+            if (auto w = wait_objects.find(fs); w != wait_objects.end()) {
+                const auto held = std::move(w->second);
+                wait_objects.erase(w);
+                for (uint32_t obj : held) deref_object(obj);
+                // deref_object can append another retired KPCR.
+                it = std::find(retired_kpcr.begin(), retired_kpcr.end(), fs);
+            }
+            wait_deadline.erase(fs); waiting_on.erase(fs); wait_order.erase(fs);
+            waiting_all.erase(fs); signal_and_wait.erase(fs); pulsed.erase(fs);
+            cs_waiting.erase(fs); io_ready_at.erase(fs); stall_until.erase(fs);
+            alerted.erase(fs); unwait_increment.erase(fs); exit_notified.erase(fs);
+            seh.erase(fs); io_completions.erase(fs); io_syncs.erase(fs);
+            readied.erase(std::remove(readied.begin(), readied.end(), fs), readied.end());
+            if (wake_fs == fs) wake_fs = 0;
+            if (nt_yield_fs == fs) nt_yield_fs = 0;
+            const uint32_t key = hle_ram_pa(exec.ctx, kt);
+            thread_priority.erase(key); thread_abs_priority.erase(key); thread_disable_boost.erase(key);
+            pinned_kpcr.erase(fs);
+            if (sys_release(exec, fs)) ++kpcr_reclaimed;
+            it = retired_kpcr.erase(it);
+        }
     }
     // The mapping whose first page is `va`'s page, or null.
     const SysMapping* sys_mapping(uint32_t va) const {
@@ -2128,6 +2222,11 @@ struct XbeHeap {
         waiting_all.clear();
         wait_objects.clear();
         refs.clear();
+        thread_pointer_objects.clear();
+        thread_kpcr.clear();
+        retired_kpcr.clear();
+        pinned_kpcr.clear();
+        kpcr_allocated = kpcr_reclaimed = 0;
         linked_mutants.clear();
         permanent_objects.clear();
         kernel_apcs.clear();
@@ -3426,8 +3525,20 @@ inline bool hle_sync_ordinal(Executor& exec, XbeHeap* heap, uint32_t ordinal) {
         bool timed_out = false;
         if (timeout_ptr) {
             int64_t t = (int64_t)(((uint64_t)mem.rd32(timeout_ptr + 4) << 32) | mem.rd32(timeout_ptr));
-            if (t >= 0) timed_out = true;   // zero, or an absolute time: no waiting here
-            else if (-t / 10000 >= 0x7FFFFFFF) {
+            if (t >= 0) {
+                // Absolute deadlines use the same 100 ns epoch as KeQuerySystemTime.
+                // A positive future value is a blocking wait. Treating it as
+                // a poll makes timed condition variables spin at full priority.
+                const uint64_t system_now = heap->boot_system_time + heap->interrupt_time();
+                timed_out = t == 0 || uint64_t(t) <= system_now;
+                if (!timed_out) {
+                    // The scheduler uses wrapping 32-bit millisecond ticks.
+                    // Recheck system time on retry, including after a clock change.
+                    const uint64_t remaining = uint64_t(t) - system_now;
+                    const uint64_t ms = (remaining - 1) / 10000 + 1;
+                    heap->wait_deadline[fs] = now + uint32_t(std::min<uint64_t>(ms, 0x7fffffff));
+                }
+            } else if ((0ull - uint64_t(t)) / 10000 >= 0x7FFFFFFF) {
                 // Longer than KeTickCount can count to (24.8 days, e.g.
                 // INFINITE ms as a relative time, as the Xbox kernel test
                 // suite waits for its threads): no deadline.  The 32-bit
@@ -4313,6 +4424,7 @@ inline bool ps_alloc_thread(XbeHeap& heap, Executor& exec, PendingThread& t) {
 // A new thread, queued for the scheduler; its handle, 0 without the memory
 // for it (PsCreateSystemThreadEx: STATUS_INSUFFICIENT_RESOURCES).
 inline uint32_t ps_create_thread(XbeHeap& heap, Executor& exec, PendingThread t, bool suspended) {
+    heap.reap_thread_kpcr(exec);
     if (!ps_alloc_thread(heap, exec, t)) return 0;
     // The thread object: signaled when the thread exits; referenced by
     // its handle and by the running thread.
@@ -4336,9 +4448,14 @@ inline uint32_t ps_create_thread(XbeHeap& heap, Executor& exec, PendingThread t,
         heap.ref_object(obj);
         t.handle = heap.add_object_handle(obj);
         heap.thread_objects[t.handle] = obj;
+        heap.thread_kpcr[obj] = t.fs;
+        heap.thread_pointer_objects[t.fs + HLE_KPCR_KTHREAD] = obj;
+        ++heap.kpcr_allocated;
         guest_mem(exec).wr32(obj + kth::UNIQUE_THREAD, t.handle);
     } else {
-        t.handle = heap.next_handle++;
+        heap.sys_release(exec, t.fs);
+        heap.sys_release(exec, t.stack);
+        return 0;
     }
     if (suspended) heap.thread_suspend[t.handle] = 1;
     heap.pending_threads.push_back(t);
@@ -4426,6 +4543,8 @@ inline void setup_kpcr(Executor& exec, uint32_t fs_base, uint32_t stack_top) {
     uint32_t prcb = fs_base + kpcr::PRCB_DATA;              // the KPRCB is inside the KPCR
     memcpy(gptr(exec, fs_base) + kpcr::PRCB, &prcb, 4);
     memcpy(gptr(exec, fs_base) + kpcr::CURRENT_THREAD, &kthread_base, 4);
+    ke_initialize_dispatcher_header(exec, kthread_base, xboxkrnl::object_type::THREAD,
+                                    xboxkrnl::dispatcher_header::BYTES / 4, 0);
     const uint32_t mutants = kthread_base + 0x10;                  // KTHREAD MutantListHead: empty
     memcpy(gptr(exec, mutants), &mutants, 4);
     memcpy(gptr(exec, mutants) + 4, &mutants, 4);
@@ -4851,6 +4970,7 @@ inline void hle_time_to_time_fields(int64_t t, int16_t f[8]) {
 // `type` is an object type export as the guest holds it (a kernel address
 // when there is a kernel image): compare its RAM address.
 inline bool ob_type_matches(Executor& exec, const XbeHeap& heap, uint32_t obj, uint32_t type) {
+    obj = heap.reference_object(obj);
     if (!type) return true;
     type = hle_ram_addr(type);
     GuestMem mem = guest_mem(exec);
@@ -6283,7 +6403,7 @@ inline bool hle_handler_body(Executor& exec, uint32_t ordinal, void* user) {
     case ORD_ObOpenObjectByPointer: {
         // NTSTATUS ObOpenObjectByPointer(PVOID Object, POBJECT_TYPE, PHANDLE)
         // A new handle to the object (a thread object's handle names its thread).
-        const uint32_t obj = stack_arg(exec, 0), handle_out = stack_arg(exec, 2);
+        const uint32_t obj = heap->reference_object(stack_arg(exec, 0)), handle_out = stack_arg(exec, 2);
         uint32_t h = 0, status = 0;
         if (!obj || !stack_arg(exec, 1) || !ob_type_matches(exec, *heap, obj, stack_arg(exec, 1))) {   // as ByPointer
             status = obj ? 0xC0000024u : 0xC000000Du;   // TYPE_MISMATCH / INVALID_PARAMETER

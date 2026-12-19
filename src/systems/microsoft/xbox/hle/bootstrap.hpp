@@ -1906,6 +1906,7 @@ inline void hle_service_smc(XboxSystem& sys) {
 
 inline bool run_step(XboxSystem& sys, uint32_t max_steps = 500'000) {
     if (!sys.running) return false;
+    sys.hle_heap.reap_thread_kpcr(*sys.exec);
 
     // --- Helper: promote pending threads to live thread slots ---
     auto promote_pending = [&]() {
@@ -2345,10 +2346,10 @@ inline bool run_step(XboxSystem& sys, uint32_t max_steps = 500'000) {
          eip == xbe::hle_stub_addr(xbe::ORD_HalReturnToFirmware));
 
     if (real_halt) {
-        // This thread is done; its stack goes back, as the kernel deletes
-        // a terminated thread's kernel stack (its KPCR stays: the HLE keys
-        // threads by it).
+        // The stack goes back at exit. The KPCR companion stays until all
+        // object references are gone and another FS is restored below.
         sys.threads[cur].alive = false;
+        sys.waiting.erase(sys.threads[cur].fs_base);
         sys.hle_heap.sys_release(*sys.exec, sys.threads[cur].stack);
         sys.hle_heap.signal_thread_object(sys.exec->phys, sys.exec->ram_size, sys.threads[cur].handle);
         xlog::print(xlog::Level::info, "[sched] Thread %d exited (EIP=%08X)\n", cur, eip);
@@ -2375,6 +2376,7 @@ inline bool run_step(XboxSystem& sys, uint32_t max_steps = 500'000) {
         }
         sys.current_thread = next;
         sys.restore_thread(next);
+        sys.hle_heap.reap_thread_kpcr(*sys.exec);
         return true;
     }
 
